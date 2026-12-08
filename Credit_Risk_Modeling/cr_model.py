@@ -395,20 +395,7 @@ plt.show()
     # This is a direct indicator of how well our model makes predictions.
 auc = roc_auc_score(y_test, prob_default)  # actual defaults vs prob. computed
 
-# THRESHOLDS
 
-# 1. We will first need to create a variable to store the predicted probabilities. We already did this point with the variable preds = clf_logistic.predict_proba(X_test)
-# 2. Then we can create a data frame from the second column OF PREDS which contains the probabilities of default. Remember preds = [prob. non deault, prob. default]
-# 3. Then we apply a quick function to assign a value of 1 if the probability of default is above our threshold of 0.5. 
-
-preds = clf_logistic.predict_proba(X_test) # KEY
-preds_df = pd.DataFrame(preds[:, 1], columns = ['prob_default']) 
-preds_df['loan_status'] = preds_df['prob_default'].apply(lambda x : 1 if x > 0.5 else 0)
-
-print(preds_df['loan_status'].value_counts())
-# The result of this is a data frame with new values for loan status based on our threshold.
-
-# THRESHOLD WORKS WITH THE CONFUSSION MATRIX, so we can se if we get a better performance setting new thresholds. 
 
 #####################################
 # CREDIT CLASSIFICATION REPORTS - NEW

@@ -423,7 +423,7 @@ def target_column(name_file = str):
 
 
 
-def plot_yahoo_timeseries(
+def plot_yahoo_timeseries_sinvol(
     tickers,
     from_date="2024-01-01",
     to_date=None,
@@ -662,7 +662,7 @@ def plot_advanced_market_profile(
     from_date="2024-01-01",
     to_date=None,
     vwap_window=20,       # Periodo para el VWAP acumulado
-    num_std=2,            # Desviaciones estándar para las bandas VWAP
+    num_std=2,            # Desviaciones estándar para las bandas WAP
     price_color="blue",   # Color base para el activo (velas) y su VWAP
     vol_profile_bins=30   # Cuántas barras horizontales tendrá el perfil
 ):
@@ -4483,3 +4483,883 @@ def vasicek_pipeline(benchmarks_recomendados, securities_y,
         return df_res[cols_resumen]
     
     return None
+
+##### PROPUESTAS DE EDRI 
+"""
+Nuevas funciones para el flujo de trading (NO modifican ninguna función existente
+de tu módulo: detect_volume_confluence_bombs, scan_market_for_bombs, etc. siguen
+intactas y siguen funcionando exactamente igual si las quieres usar por separado).
+ 
+1. detect_edri_extreme_points()
+   -> Réplica en Python del indicador de TradingView "Edri Extreme Points Buy & Sell".
+      Cruce de CCI/Momentum + condición de sobrecompra/sobreventa RSI + divergencia
+      regular opcional. Genera columnas EDRI_Buy / EDRI_Sell.
+      Acepta un DataFrame ya descargado (parámetro `data`) para no repetir
+      llamadas a Yahoo Finance cuando se usa dentro de otra función.
+ 
+2. scan_bomb_edri_confluence()
+   -> Función de fusión "limpia": para cada ticker hace UNA sola descarga de
+      Yahoo Finance y calcula, sobre el mismo DataFrame:
+        Etapa 1 (SEÑAL)        -> lógica de detect_volume_confluence_bombs
+                                   (Vol Z-Score + zona HVN del Volume Profile)
+        Etapa 2 (CONFIRMACIÓN) -> lógica EDRI (cruce CCI/Momentum + RSI extremo)
+      Solo reporta un activo cuando ambas etapas confluyen dentro de una ventana
+      de N días. No imprime ruido por cada ticker/día individual: solo el
+      resumen final de confluencias reales. Sirve para 1 ticker o una lista.
+ 
+Requiere: pandas, numpy, yfinance, mplfinance (ya usados en tu módulo actual).
+"""
+ 
+import numpy as np
+import pandas as pd
+import yfinance as yf
+import mplfinance as mpf
+ 
+ 
+# ------------------------------------------------------------
+# Helpers de bajo nivel que replican EXACTAMENTE primitivas de Pine v5
+# ------------------------------------------------------------
+def _pine_rma(series, length):
+    """
+    Réplica exacta de ta.rma() de Pine Script (suavizado de Wilder).
+    A diferencia de una EMA normal (ewm), ta.rma:
+      - Está indefinida (na) hasta acumular `length` valores.
+      - Su primer valor válido es la SMA simple de esos primeros `length` valores.
+      - De ahí en adelante: rma[i] = alpha*x[i] + (1-alpha)*rma[i-1], con alpha=1/length.
+    Usar pandas.ewm(alpha=1/length) por sí solo NO es equivalente porque
+    ewm semilla con el primer dato crudo, no con una SMA, y esa diferencia
+    se arrastra (aunque decae) durante muchas barras.
+    """
+    values = series.to_numpy(dtype=float)
+    out = np.full(len(values), np.nan)
+ 
+    valid = ~np.isnan(values)
+    if not valid.any():
+        return pd.Series(out, index=series.index)
+ 
+    first_valid = int(np.argmax(valid))
+    seed_idx = first_valid + length - 1
+    if seed_idx >= len(values):
+        return pd.Series(out, index=series.index)
+ 
+    alpha = 1.0 / length
+    out[seed_idx] = np.nanmean(values[first_valid: first_valid + length])
+    for i in range(seed_idx + 1, len(values)):
+        out[i] = alpha * values[i] + (1 - alpha) * out[i - 1]
+ 
+    return pd.Series(out, index=series.index)
+ 
+ 
+def _pine_cross_zero(series):
+    """
+    Réplica exacta de ta.cross(source, 0) de Pine.
+    OJO: ta.cross() en Pine NO distingue dirección — es True cuando la
+    serie cruza el nivel (en cualquier sentido), estrictamente (no basta
+    con tocar 0, tiene que quedar del otro lado). Por eso en el script
+    original 'ccimomCrossUp' y 'ccimomCrossDown' son la MISMA condición;
+    quien de verdad separa compra de venta es el filtro RSI (oversold vs
+    overbought) y el tipo de divergencia, no el cruce en sí.
+    """
+    prev = series.shift(1)
+    cruzo_hacia_arriba = (prev < 0) & (series > 0)
+    cruzo_hacia_abajo = (prev > 0) & (series < 0)
+    return cruzo_hacia_arriba | cruzo_hacia_abajo
+ 
+ 
+# ============================================================
+# 1) EDRI EXTREME POINTS — Puerto EXACTO de Pine Script v5 a Python
+# ============================================================
+def detect_edri_extreme_points(
+    ticker=None,
+    data=None,                    # DataFrame OHLC ya descargado (evita re-descargar)
+    from_date="2024-01-01",
+    to_date=None,
+    entry_signal_source="CCI",    # 'CCI' o 'Momentum'
+    ccimom_length=10,
+    use_divergence=True,
+    rsi_overbought=65,
+    rsi_oversold=35,
+    rsi_length=14,
+    plot_mean_reversion=False,
+    ema_period=200,
+    band_multiplier=1.8,
+    plot=True,
+    price_color="blue",
+):
+    """
+    Réplica LÍNEA POR LÍNEA del indicador 'Edri Extreme Points Buy & Sell'
+    (rodavlas12, Pine v5) — no una aproximación.
+ 
+    Correspondencia exacta con el Pine original:
+      momLength           = ccimomLength si entry_signal_source=='Momentum', si no 10
+      mom                 = close - close[momLength]
+      cci                 = ta.cci(close, ccimomLength)   ← sobre CLOSE, no HLC3
+      ccimomCrossUp/Down  = ta.cross(source, 0)  → en Pine NO distingue dirección:
+                             es el mismo evento para ambas, el filtro RSI decide
+      up/down (RSI)       = ta.rma(...) → suavizado de Wilder exacto, no EMA
+      oversoldAgo/        = rsi[0..3] tocando el nivel en las últimas 4 velas
+      overboughtAgo
+      bullish/bearishDiv  = comparación rsi[0] vs rsi[1] vs rsi[2]
+      longEntry/shortEntry= cruce AND condición RSI AND (divergencia si aplica)
+      meanReversion/bands = ta.ema(close, emaPeriod) ± ta.stdev(close, emaPeriod)*mult
+                             (ta.stdev de Pine es poblacional, ddof=0)
+ 
+    Puedes llamarla de dos formas:
+      detect_edri_extreme_points(ticker="AAPL")                # descarga sola
+      detect_edri_extreme_points(ticker="AAPL", data=df_ya_descargado)  # reutiliza data
+ 
+    Devuelve el DataFrame de precios con las columnas añadidas:
+      CCI, Momentum, RSI, EDRI_Buy, EDRI_Sell
+      (y Mean_Reversion / Upper_Band / Lower_Band si plot_mean_reversion=True)
+    """
+    if data is not None:
+        df = data.copy()
+    else:
+        if ticker is None:
+            raise ValueError("Debes pasar 'ticker' o un DataFrame en 'data'.")
+        df = yf.download(ticker, start=from_date, end=to_date, auto_adjust=False, progress=False)
+        if df.empty:
+            print(f"No se encontraron datos para {ticker}")
+            return None
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.droplevel(1)
+ 
+    close = df["Close"]
+ 
+    # --- momLength = ccimomCross == 'Momentum' ? ccimomLength : 10 ---
+    mom_length = ccimom_length if entry_signal_source == "Momentum" else 10
+    mom = close - close.shift(mom_length)
+ 
+    # --- cci = ta.cci(close, ccimomLength)  →  SOBRE CLOSE, no HLC3 ---
+    sma_close = close.rolling(ccimom_length).mean()
+    mean_dev_close = close.rolling(ccimom_length).apply(
+        lambda x: np.mean(np.abs(x - x.mean())), raw=True
+    )
+    cci = (close - sma_close) / (0.015 * mean_dev_close)
+ 
+    source_series = mom if entry_signal_source == "Momentum" else cci
+ 
+    # --- ccimomCrossUp = ccimomCrossDown = ta.cross(source, 0) (simétrico) ---
+    ccimom_cross = _pine_cross_zero(source_series)
+ 
+    # --- RSI clásico de Pine: up/down suavizados con ta.rma (Wilder real) ---
+    change = close.diff()  # ta.change(src)
+    up_raw = change.clip(lower=0)      # math.max(ta.change(src), 0)
+    down_raw = -change.clip(upper=0)   # -math.min(ta.change(src), 0)
+    up = _pine_rma(up_raw, rsi_length)
+    down = _pine_rma(down_raw, rsi_length)
+ 
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rsi_formula = 100 - 100 / (1 + up / down)
+ 
+    # rsi = down == 0 ? 100 : up == 0 ? 0 : formula   (orden exacto del ternario)
+    rsi = pd.Series(
+        np.select([down == 0, up == 0], [100, 0], default=rsi_formula),
+        index=close.index,
+    )
+    rsi = rsi.where(~(up.isna() | down.isna()))  # na mientras el RMA no esté sembrado
+ 
+    # --- oversoldAgo / overboughtAgo: rsi[0], rsi[1], rsi[2], rsi[3] ---
+    oversold_ago = (
+        (rsi <= rsi_oversold)
+        | (rsi.shift(1) <= rsi_oversold)
+        | (rsi.shift(2) <= rsi_oversold)
+        | (rsi.shift(3) <= rsi_oversold)
+    )
+    overbought_ago = (
+        (rsi >= rsi_overbought)
+        | (rsi.shift(1) >= rsi_overbought)
+        | (rsi.shift(2) >= rsi_overbought)
+        | (rsi.shift(3) >= rsi_overbought)
+    )
+ 
+    # --- bullishDivergenceCondition / bearishDivergenceCondition ---
+    bullish_div = (rsi > rsi.shift(1)) & (rsi.shift(1) < rsi.shift(2))
+    bearish_div = (rsi < rsi.shift(1)) & (rsi.shift(1) > rsi.shift(2))
+ 
+    # --- longEntryCondition / shortEntryCondition ---
+    long_entry = ccimom_cross & oversold_ago & (bullish_div if use_divergence else True)
+    short_entry = ccimom_cross & overbought_ago & (bearish_div if use_divergence else True)
+ 
+    df["CCI"] = cci
+    df["Momentum"] = mom
+    df["RSI"] = rsi
+    df["EDRI_Buy"] = long_entry.fillna(False)
+    df["EDRI_Sell"] = short_entry.fillna(False)
+ 
+    if plot_mean_reversion:
+        # ta.ema(close, emaPeriod) -> EMA estándar (span=length, adjust=False)
+        mean_rev = close.ewm(span=ema_period, adjust=False).mean()
+        # ta.stdev(close, emaPeriod) -> Pine usa desviación POBLACIONAL (ddof=0)
+        std_dev = close.rolling(ema_period).std(ddof=0)
+        df["Mean_Reversion"] = mean_rev
+        df["Upper_Band"] = mean_rev + std_dev * band_multiplier
+        df["Lower_Band"] = mean_rev - std_dev * band_multiplier
+ 
+    if plot:
+        addplots = []
+        if plot_mean_reversion:
+            addplots += [
+                mpf.make_addplot(df["Upper_Band"], color="magenta", width=1.0),
+                mpf.make_addplot(df["Mean_Reversion"], color="gray", width=1.0),
+                mpf.make_addplot(df["Lower_Band"], color="blue", width=1.0),
+            ]
+ 
+        buy_markers = df["Close"].where(df["EDRI_Buy"]) * 0.995
+        sell_markers = df["Close"].where(df["EDRI_Sell"]) * 1.005
+        if buy_markers.notna().any():
+            addplots.append(mpf.make_addplot(
+                buy_markers, type="scatter", markersize=70, marker="^", color="lime"
+            ))
+        if sell_markers.notna().any():
+            addplots.append(mpf.make_addplot(
+                sell_markers, type="scatter", markersize=70, marker="v", color="red"
+            ))
+ 
+        custom_colors = mpf.make_marketcolors(
+            up=price_color, down=price_color, edge=price_color, wick=price_color,
+            volume="gray", inherit=True,
+        )
+        custom_style = mpf.make_mpf_style(marketcolors=custom_colors, gridstyle="--", y_on_right=False)
+ 
+        titulo = f"\nEDRI Extreme Points: {ticker}" if ticker else "\nEDRI Extreme Points"
+        mpf.plot(
+            df, type="candle", style=custom_style, addplot=addplots, volume=True,
+            title=titulo, ylabel="Price", ylabel_lower="Volume", figsize=(14, 8),
+        )
+        mpf.show()
+ 
+    return df
+
+# ============================================================
+# 2) FUSIÓN — Bomba de Volumen (Etapa 1) + Confirmación EDRI (Etapa 2)
+#    Descarga única por ticker, cálculo silencioso, reporte limpio.
+# ============================================================
+def scan_bomb_edri_confluence(
+    tickers,
+    from_date="2024-01-01",
+    to_date=None,
+    vol_z_window=20,              # ventana para el Z-Score de volumen (Etapa 1)
+    volume_z_threshold=2.5,       # umbral de "pico" de volumen
+    vol_profile_bins=50,          # cubetas del Volume Profile
+    hvn_percentile=70,            # percentil que define zona de alto volumen (HVN)
+    dias_atras=5,                 # cuántos días recientes revisar en busca de bombas
+    ventana_confirmacion_dias=3,  # ventana tras la bomba para exigir confirmación EDRI
+    edri_kwargs=None,             # kwargs extra para detect_edri_extreme_points
+    plot_best=False,              # si True y es UN solo ticker, grafica la confluencia
+    price_color="blue",
+):
+    """
+    Escanea uno o varios tickers buscando confluencias de dos etapas:
+
+      Etapa 1 (SEÑAL)        -> pico de volumen (Z-Score) que además cae dentro
+                                 de una zona de alta densidad del Volume Profile (HVN).
+                                 Misma lógica matemática que detect_volume_confluence_bombs,
+                                 pero recalculada aquí sobre la MISMA descarga que EDRI
+                                 (una sola llamada a Yahoo Finance por ticker).
+      Etapa 2 (CONFIRMACIÓN) -> EDRI (cruce CCI/Momentum + RSI extremo, con
+                                 divergencia opcional) confirma dirección dentro
+                                 de 'ventana_confirmacion_dias' después de la bomba.
+
+    Un ticker solo aparece en el resultado si hubo confirmación real — no se
+    imprime nada por cada ticker sin señal, así que el output queda limpio
+    incluso escaneando listas grandes.
+
+    Parámetros
+    ----------
+    tickers : str o list[str]
+        Un ticker o una lista de tickers.
+
+    Devuelve
+    --------
+    DataFrame con: Ticker, Fecha_Bomba, Fecha_Confirmacion_EDRI, Tipo_Señal,
+    Precio_Cierre_Bomba, Vol_ZScore, Bomba_Score, RSI_Confirmacion
+    ordenado por Bomba_Score descendente.
+    """
+    edri_kwargs = edri_kwargs or {}
+    if isinstance(tickers, str):
+        tickers = [tickers]
+
+    confluencias = []
+
+    for ticker in tickers:
+        try:
+            # ── Descarga única para este ticker ──────────────────────────
+            df = yf.download(
+                tickers=ticker, start=from_date, end=to_date,
+                auto_adjust=False, progress=False,
+            )
+            if df.empty:
+                continue
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = df.columns.droplevel(1)
+
+            # ── ETAPA 1: pico de volumen (Z-Score) ───────────────────────
+            vol_mean = df["Volume"].rolling(window=vol_z_window).mean()
+            vol_std = df["Volume"].rolling(window=vol_z_window).std()
+            df["Vol_ZScore"] = (df["Volume"] - vol_mean) / vol_std
+            is_volume_peak = df["Vol_ZScore"] >= volume_z_threshold
+
+            # ── ETAPA 1: zonas de alta densidad (HVN) del Volume Profile ─
+            price_min, price_max = df["Low"].min(), df["High"].max()
+            bin_size = (price_max - price_min) / vol_profile_bins
+            df["Price_Bin"] = df["Close"].apply(lambda x: bin_size * round(x / bin_size, 0))
+            volume_profile = df.groupby("Price_Bin")["Volume"].sum()
+            hvn_threshold = np.percentile(volume_profile.values, hvn_percentile)
+            hvn_bins = volume_profile[volume_profile >= hvn_threshold].index
+            is_in_hvn = df["Price_Bin"].isin(hvn_bins)
+
+            df["Bomba_Detectada"] = is_volume_peak & is_in_hvn
+
+            # Score armónico: fuerza del Z-Score * peso relativo de la zona de precio
+            max_vp_vol = volume_profile.max()
+            bin_weight = df["Price_Bin"].map(volume_profile) / max_vp_vol
+            df["Bomba_Score"] = np.where(
+                df["Bomba_Detectada"], (df["Vol_ZScore"] * bin_weight).round(2), 0.0
+            )
+
+            # ── ETAPA 2: EDRI sobre el MISMO DataFrame (sin re-descargar) ─
+            df = detect_edri_extreme_points(ticker=ticker, data=df, plot=False, **edri_kwargs)
+
+            # ── Cruce de etapas: bomba reciente + confirmación EDRI ──────
+            ultimos_dias = df.tail(dias_atras)
+            bombas_recientes = ultimos_dias[ultimos_dias["Bomba_Detectada"]]
+
+            for fecha_bomba, fila_bomba in bombas_recientes.iterrows():
+                fecha_limite = fecha_bomba + pd.Timedelta(days=ventana_confirmacion_dias)
+                ventana = df.loc[fecha_bomba:fecha_limite]
+                if ventana.empty:
+                    continue
+
+                confirma_compra = ventana["EDRI_Buy"].any()
+                confirma_venta = ventana["EDRI_Sell"].any()
+                if not (confirma_compra or confirma_venta):
+                    continue
+
+                col_confirma = "EDRI_Buy" if confirma_compra else "EDRI_Sell"
+                fila_confirma = ventana[ventana[col_confirma]].iloc[0]
+                fecha_confirma = ventana[ventana[col_confirma]].index[0]
+
+                confluencias.append({
+                    "Ticker": ticker,
+                    "Fecha_Bomba": fecha_bomba.strftime("%Y-%m-%d"),
+                    "Fecha_Confirmacion_EDRI": fecha_confirma.strftime("%Y-%m-%d"),
+                    "Tipo_Señal": "COMPRA (Bomba + EDRI Buy)" if confirma_compra else "VENTA (Bomba + EDRI Sell)",
+                    "Precio_Cierre_Bomba": round(fila_bomba["Close"], 2),
+                    "Vol_ZScore": round(fila_bomba["Vol_ZScore"], 2),
+                    "Bomba_Score": fila_bomba["Bomba_Score"],
+                    "RSI_Confirmacion": round(fila_confirma["RSI"], 2),
+                })
+
+            # ── Gráfico opcional solo cuando es un único ticker ──────────
+            if plot_best and len(tickers) == 1 and confluencias:
+                _plot_bomb_edri_confluence(df, ticker, confluencias, vol_profile_bins, price_color)
+
+        except Exception:
+            # Se mantiene el escaneo corriendo aunque falle un ticker puntual
+            continue
+
+    if confluencias:
+        df_confluencias = pd.DataFrame(confluencias).sort_values(
+            by="Bomba_Score", ascending=False
+        ).reset_index(drop=True)
+        print(f"✅ {len(df_confluencias)} confluencia(s) BOMBA + EDRI encontradas "
+              f"en {len(tickers)} activo(s) analizados.")
+        return df_confluencias
+
+    print(f"[-] Sin confluencias BOMBA + EDRI en los {len(tickers)} activo(s) analizados.")
+    return pd.DataFrame(columns=[
+        "Ticker", "Fecha_Bomba", "Fecha_Confirmacion_EDRI", "Tipo_Señal",
+        "Precio_Cierre_Bomba", "Vol_ZScore", "Bomba_Score", "RSI_Confirmacion",
+    ])
+
+
+def _plot_bomb_edri_confluence(df, ticker, confluencias, vol_profile_bins, price_color):
+    """
+    Auxiliar interno: candle + Volume Profile (fragmento reutilizado de tus
+    funciones plot_advanced_market_profile_*) + marcadores de la(s)
+    confluencia(s) Bomba+EDRI encontradas para este ticker.
+    """
+    custom_colors = mpf.make_marketcolors(
+        up=price_color, down=price_color, edge=price_color, wick=price_color,
+        volume="gray", inherit=True,
+    )
+    custom_style = mpf.make_mpf_style(marketcolors=custom_colors, gridstyle="--", y_on_right=False)
+
+    fechas_confirma = [pd.to_datetime(c["Fecha_Confirmacion_EDRI"]) for c in confluencias if c["Ticker"] == ticker]
+    vlines = dict(vlines=fechas_confirma, colors="red", linewidths=1.2, linestyle="--") if fechas_confirma else None
+
+    fig, axlist = mpf.plot(
+        df, type="candle", style=custom_style, volume=True,
+        title=f"\nConfluencia Bomba + EDRI: {ticker}", ylabel="Price",
+        ylabel_lower="Volume", figsize=(14, 9), returnfig=True,
+        **({"vlines": vlines} if vlines else {}),
+    )
+    ax_price = axlist[0]
+
+    # Perfil de volumen (mismo fragmento que en tus funciones de Market Profile)
+    price_min, price_max = df["Low"].min(), df["High"].max()
+    bin_size = (price_max - price_min) / vol_profile_bins
+    volume_profile = df["Volume"].groupby(df["Close"].apply(lambda x: bin_size * round(x / bin_size, 0))).sum()
+    vp_prices = volume_profile.index.values
+    scaled_volumes = (volume_profile.values / volume_profile.max()) * (len(df) * 0.25)
+    right_edge_x = len(df) - 1
+
+    ax_price.barh(
+        vp_prices, width=-scaled_volumes, left=right_edge_x, height=bin_size * 0.85,
+        align="center", color="gray", alpha=0.25, edgecolor="gray",
+    )
+    mpf.show()
+
+def plot_advanced_market_profile_visual_performance_colored(
+    ticker,
+    from_date="2024-01-01",
+    to_date=None,
+    vwap_window=20,
+    num_std=2,
+    price_color="blue",        # ahora solo se usa para VWAP y sus bandas
+    vol_profile_bins=30,
+    mark_high_vol_days=False,
+    custom_dates_to_mark=None,
+    up_color="green",
+    down_color="red",
+):
+    """
+    Igual que plot_advanced_market_profile_visual_performance, pero:
+      - Velas verdes (cierre > apertura) y rojas (cierre <= apertura).
+      - Líneas verticales de alto volumen en VERDE si fue subida con convicción
+        y en ROJO si fue caída con presión.
+    """
+    # 1. DESCARGA
+    data = yf.download(tickers=ticker, start=from_date, end=to_date,
+                       auto_adjust=False, progress=False)
+    if data.empty:
+        print(f"No se encontraron datos para el ticker {ticker}")
+        return None
+    if isinstance(data.columns, pd.MultiIndex):
+        data.columns = data.columns.droplevel(1)
+
+    try:
+        float_shares = yf.Ticker(ticker).info.get("floatShares", None)
+    except Exception:
+        float_shares = None
+
+    # 2. VWAP, RELVOL, ROTACIÓN
+    typical_price = (data["High"] + data["Low"] + data["Close"]) / 3
+    rolling_tp_v = (typical_price * data["Volume"]).rolling(window=vwap_window).sum()
+    rolling_vol = data["Volume"].rolling(window=vwap_window).sum()
+    data["VWAP"] = rolling_tp_v / rolling_vol
+
+    rolling_variance = (((typical_price - data["VWAP"]) ** 2) * data["Volume"]
+                        ).rolling(window=vwap_window).sum() / rolling_vol
+    data["VWAP_Std"] = np.sqrt(rolling_variance)
+    data["VWAP_Upper"] = data["VWAP"] + num_std * data["VWAP_Std"]
+    data["VWAP_Lower"] = data["VWAP"] - num_std * data["VWAP_Std"]
+
+    data["Vol_Avg"] = data["Volume"].rolling(window=vwap_window).mean()
+    data["RelVol"] = data["Volume"] / data["Vol_Avg"]
+    data["Float_Rotation_%"] = (data["Volume"] / float_shares) * 100 if float_shares else np.nan
+
+    data = data.dropna(subset=["VWAP", "VWAP_Std", "Vol_Avg", "RelVol"]).copy()
+    if data.empty or len(data) < 2:
+        print(f"\n[ERROR] No hay suficientes datos para {ticker} con ventana de {vwap_window} días.")
+        return None
+
+    # 3. REPORTE DE VOLUMEN ALTO
+    high_vol_days = data[data["RelVol"] >= 1.5]
+    report_rows, detected_dates = [], []
+
+    for date, row in high_vol_days.iterrows():
+        detected_dates.append(date)
+        rel_vol_val = round(row["RelVol"], 2)
+        vol_type = "Moderadamente Alto" if rel_vol_val <= 2.0 else "Muy Alto (Foco de Mercado)"
+        es_subida = row["Close"] > row["Open"]
+        bias = ("Subida con Convicción (Respaldo comprador)" if es_subida
+                else "Caída con Presión / Pánico (Liquidación masiva)")
+
+        float_txt = ""
+        if not np.isnan(row["Float_Rotation_%"]):
+            rot_val = round(row["Float_Rotation_%"], 1)
+            float_txt = f" | Rotación de Float: {rot_val}%"
+            if rot_val >= 100:
+                float_txt += " [ALERTA: Volteo de Float]"
+
+        report_rows.append({
+            "Fecha (Año-Mes-Día)": date.strftime("%Y-%m-%d"),
+            "Volumen Diario": int(row["Volume"]),
+            "RelVol": rel_vol_val,
+            "Rotación Float (%)": round(row["Float_Rotation_%"], 2) if float_shares else "N/A",
+            "Dirección": "🟢 SUBIDA" if es_subida else "🔴 CAÍDA",
+            "Razón del Impacto": f"Volumen {vol_type} (X {rel_vol_val} del promedio). {bias}{float_txt}",
+        })
+
+    df_reporte = pd.DataFrame(report_rows)
+    print(f"\n=== REPORTE DE DÍAS CON VOLUMEN ANORMALMENTE ALTO PARA {ticker.upper()} ===")
+    if not df_reporte.empty:
+        df_reporte = df_reporte.sort_values("Fecha (Año-Mes-Día)", ascending=False).reset_index(drop=True)
+        print(df_reporte.to_string(index=False))
+    else:
+        print("No se registraron días con RelVol superior a 1.5 en este rango de fechas.")
+
+    # 4. LÍNEAS VERTICALES CON COLOR SEGÚN DIRECCIÓN
+    fechas_a_marcar = set()
+    if mark_high_vol_days:
+        fechas_a_marcar.update(detected_dates)
+    if custom_dates_to_mark is not None:
+        lista = custom_dates_to_mark if isinstance(custom_dates_to_mark, list) else [custom_dates_to_mark]
+        fechas_a_marcar.update(pd.to_datetime(d) for d in lista)
+
+    vline_dates, vline_colors = [], []
+    for ts in sorted(fechas_a_marcar):
+        if ts in data.index:
+            fila = data.loc[ts]
+            vline_dates.append(ts)
+            vline_colors.append(up_color if fila["Close"] > fila["Open"] else down_color)
+
+    # 5. ESTILO: VELAS VERDES / ROJAS
+    market_colors = mpf.make_marketcolors(
+        up=up_color, down=down_color,
+        edge="inherit", wick="inherit", volume="inherit",
+    )
+    custom_style = mpf.make_mpf_style(marketcolors=market_colors, gridstyle="--", y_on_right=False)
+
+    additional_plots = [
+        mpf.make_addplot(data["VWAP"], color=price_color, width=2.0, label="VWAP"),
+        mpf.make_addplot(data["VWAP_Upper"], color=price_color, width=1.0, linestyle=":", alpha=0.5),
+        mpf.make_addplot(data["VWAP_Lower"], color=price_color, width=1.0, linestyle=":", alpha=0.5),
+    ]
+
+    title_text = f"\nMarket Profile: {ticker} (VWAP & Volume Profile)"
+    if float_shares and float_shares < 20_000_000:
+        title_text += " - ¡ALERTA: ACTIVO LOW FLOAT!"
+
+    plot_kwargs = dict(
+        data=data, type="candle", style=custom_style, addplot=additional_plots,
+        volume=True, title=title_text, ylabel="Price", ylabel_lower="Volume Traded",
+        figsize=(14, 9), returnfig=True,
+    )
+    if vline_dates:
+        plot_kwargs["vlines"] = dict(vlines=vline_dates, colors=vline_colors,
+                                     linewidths=1.2, linestyle="--")
+
+    fig, axlist = mpf.plot(**plot_kwargs)
+    ax_price = axlist[0]
+
+    ax_price.fill_between(range(len(data)), data["VWAP_Lower"], data["VWAP_Upper"],
+                          color=price_color, alpha=0.10, label="VWAP Band")
+
+    # Volume Profile
+    price_min, price_max = data["Low"].min(), data["High"].max()
+    bin_size = (price_max - price_min) / vol_profile_bins
+    volume_profile = data["Volume"].groupby(
+        data["Close"].apply(lambda x: bin_size * round(x / bin_size, 0))).sum()
+    scaled_volumes = (volume_profile.values / volume_profile.values.max()) * (len(data) * 0.25)
+
+    ax_price.barh(volume_profile.index.values, width=-scaled_volumes, left=len(data) - 1,
+                  height=bin_size * 0.85, align="center", color="gray", alpha=0.25, edgecolor="gray")
+
+    mpf.show()
+    return df_reporte
+
+################################################################################################################################
+################################################################################################################################
+################################################################################################################################
+import matplotlib.gridspec as gridspec
+from matplotlib.lines import Line2D
+
+"""
+Reporte técnico integral en UNA SOLA IMAGEN
+--------------------------------------------
+Fusiona en un solo dashboard:
+  - Panel principal: velas + EMAs/SMAs + Bandas de Bollinger + Fibonacci + Perfil de volumen
+  - Panel de volumen
+  - Panel MACD
+  - Panel RSI
+  - Panel Estocástico (5,9,2)
+  - Panel ADX
+  - Panel ROC + ATR (doble eje)
+  - Panel Equivolume (velas cuyo ancho representa el volumen; eje X propio)
+
+Requiere: yfinance, pandas, numpy, matplotlib, mplfinance
+    pip install yfinance pandas numpy matplotlib mplfinance
+"""
+
+import yfinance as yf
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+import matplotlib.patches as patches
+from matplotlib.lines import Line2D
+import mplfinance as mpf
+
+
+def reporte_tecnico_completo(
+    ticker,
+    from_date="2025-01-01",
+    to_date=None,
+    usar_emas=True,          # True -> EMA 9/21/54/89 | False -> SMA 10/50/200
+    rsi_p=14,
+    est_k=5, est_d=9, est_s=2,
+    adx_p=14,
+    roc_p=12,
+    atr_p=14,
+    vol_profile_bins=30,
+    guardar_como=None,       # ej: "reporte_DIS.png"
+):
+    # ------------------------------------------------------------------
+    # 1. DESCARGA ÚNICA DE DATOS
+    # ------------------------------------------------------------------
+    data = yf.download(ticker, start=from_date, end=to_date, auto_adjust=False, progress=False)
+    if data.empty:
+        print(f"No hay datos para {ticker}")
+        return None
+    if isinstance(data.columns, pd.MultiIndex):
+        data.columns = data.columns.droplevel(1)
+    df = data.dropna().copy()
+    df_equivolume_base = df.copy()  # base "limpia" para el panel Equivolume (rango completo)
+
+    # ------------------------------------------------------------------
+    # 2. CÁLCULO DE TODOS LOS INDICADORES
+    # ------------------------------------------------------------------
+    # Medias móviles
+    df["EMA_9"] = df["Close"].ewm(span=9, adjust=False).mean()
+    df["EMA_21"] = df["Close"].ewm(span=21, adjust=False).mean()
+    df["EMA_54"] = df["Close"].ewm(span=54, adjust=False).mean()
+    df["EMA_89"] = df["Close"].ewm(span=89, adjust=False).mean()
+    df["SMA_10"] = df["Close"].rolling(window=10).mean()
+    df["SMA_50"] = df["Close"].rolling(window=50).mean()
+    df["SMA_200"] = df["Close"].rolling(window=200).mean()
+
+    # Bandas de Bollinger (EMA 20 +/- 2 desv. est.)
+    df["BB_Base"] = df["Close"].ewm(span=20, adjust=False).mean()
+    bb_std = df["Close"].rolling(window=20).std()
+    df["BB_Upper"] = df["BB_Base"] + 2 * bb_std
+    df["BB_Lower"] = df["BB_Base"] - 2 * bb_std
+
+    # MACD (12, 26, 9)
+    ema_12 = df["Close"].ewm(span=12, adjust=False).mean()
+    ema_26 = df["Close"].ewm(span=26, adjust=False).mean()
+    df["MACD"] = ema_12 - ema_26
+    df["MACD_Signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
+    df["MACD_Hist"] = df["MACD"] - df["MACD_Signal"]
+
+    # RSI
+    delta = df["Close"].diff()
+    gain = delta.where(delta > 0, 0).rolling(window=rsi_p).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(window=rsi_p).mean()
+    df["RSI"] = 100 - (100 / (1 + (gain / loss)))
+
+    # Estocástico (K, suavizado, D)
+    low_k = df["Low"].rolling(window=est_k).min()
+    high_k = df["High"].rolling(window=est_k).max()
+    df["%K_rapido"] = 100 * ((df["Close"] - low_k) / (high_k - low_k))
+    df["%K"] = df["%K_rapido"].rolling(window=est_s).mean()
+    df["%D"] = df["%K"].rolling(window=est_d).mean()
+
+    # ROC
+    df["ROC"] = ((df["Close"] - df["Close"].shift(roc_p)) / df["Close"].shift(roc_p)) * 100
+
+    # True Range / ATR
+    tr1 = df["High"] - df["Low"]
+    tr2 = (df["High"] - df["Close"].shift(1)).abs()
+    tr3 = (df["Low"] - df["Close"].shift(1)).abs()
+    df["TR"] = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    df["ATR"] = df["TR"].rolling(window=atr_p).mean()
+
+    # ADX
+    up_move = df["High"].diff()
+    down_move = df["Low"].diff()
+    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0)
+    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0)
+    tr_smooth = df["TR"].rolling(window=adx_p).sum()
+    plus_di = 100 * (pd.Series(plus_dm, index=df.index).rolling(window=adx_p).sum() / tr_smooth)
+    minus_di = 100 * (pd.Series(minus_dm, index=df.index).rolling(window=adx_p).sum() / tr_smooth)
+    dx = 100 * (abs(plus_di - minus_di) / (plus_di + minus_di))
+    df["ADX"] = dx.rolling(window=adx_p).mean()
+
+    df = df.dropna()
+
+    # ------------------------------------------------------------------
+    # 3. LAYOUT: UNA FIGURA, 8 PANELES APILADOS
+    # ------------------------------------------------------------------
+    fig = plt.figure(figsize=(16, 26))
+    gs = gridspec.GridSpec(8, 1, height_ratios=[3, 1, 1, 1, 1, 1, 1, 2], hspace=0.45, figure=fig)
+
+    ax_price  = fig.add_subplot(gs[0])
+    ax_vol    = fig.add_subplot(gs[1], sharex=ax_price)
+    ax_macd   = fig.add_subplot(gs[2], sharex=ax_price)
+    ax_rsi    = fig.add_subplot(gs[3], sharex=ax_price)
+    ax_stoch  = fig.add_subplot(gs[4], sharex=ax_price)
+    ax_adx    = fig.add_subplot(gs[5], sharex=ax_price)
+    ax_rocatr = fig.add_subplot(gs[6], sharex=ax_price)
+    ax_equiv  = fig.add_subplot(gs[7])  # eje propio: su X es volumen acumulado, no fechas
+
+    # --- Panel principal: velas + medias + Bollinger ---
+    additional_plots = []
+    if usar_emas:
+        additional_plots += [
+            mpf.make_addplot(df["EMA_9"], ax=ax_price, color="cyan", width=1.0, label="EMA 9"),
+            mpf.make_addplot(df["EMA_21"], ax=ax_price, color="blue", width=1.0, label="EMA 21"),
+            mpf.make_addplot(df["EMA_54"], ax=ax_price, color="darkorange", width=1.2, label="EMA 54"),
+            mpf.make_addplot(df["EMA_89"], ax=ax_price, color="red", width=1.5, label="EMA 89"),
+        ]
+    else:
+        additional_plots += [
+            mpf.make_addplot(df["SMA_10"], ax=ax_price, color="lightblue", width=1.0, label="SMA 10"),
+            mpf.make_addplot(df["SMA_50"], ax=ax_price, color="purple", width=1.2, label="SMA 50"),
+            mpf.make_addplot(df["SMA_200"], ax=ax_price, color="black", width=1.8, label="SMA 200"),
+        ]
+    additional_plots += [
+        mpf.make_addplot(df["BB_Upper"], ax=ax_price, color="gray", linestyle="--", width=1.0, label="BB Upper"),
+        mpf.make_addplot(df["BB_Lower"], ax=ax_price, color="gray", linestyle="--", width=1.0, label="BB Lower"),
+    ]
+
+    custom_colors = mpf.make_marketcolors(up="green", down="red", edge="inherit", wick="inherit", volume="silver")
+    custom_style = mpf.make_mpf_style(marketcolors=custom_colors, gridstyle="--", y_on_right=False)
+
+    mpf.plot(
+        df,
+        type="candle",
+        style=custom_style,
+        addplot=additional_plots,
+        ax=ax_price,
+        volume=ax_vol,
+    )
+
+    ax_price.fill_between(range(len(df)), df["BB_Lower"], df["BB_Upper"], color="gray", alpha=0.05)
+    ax_price.set_title(f"Reporte Técnico Integral: {ticker}", fontsize=15, fontweight="bold")
+    ax_price.set_ylabel("Precio")
+
+    # Fibonacci sobre el rango visible
+    high_max, low_min = df["High"].max(), df["Low"].min()
+    diff = high_max - low_min
+    niveles_fibo = {
+        "0.0%": high_max,
+        "38.2%": high_max - 0.382 * diff,
+        "50.0%": high_max - 0.500 * diff,
+        "61.8%": high_max - 0.618 * diff,
+        "100.0%": low_min,
+    }
+    colores_fibo = ["red", "orange", "green", "blue", "purple"]
+    for i, (nombre, precio) in enumerate(niveles_fibo.items()):
+        ax_price.axhline(precio, color=colores_fibo[i], linestyle="-.", alpha=0.5, lw=1)
+        ax_price.text(0, precio, f" Fibo {nombre}", color=colores_fibo[i], va="bottom", fontsize=8)
+
+    # Perfil de volumen (histograma horizontal a la derecha)
+    price_min, price_max = df["Low"].min(), df["High"].max()
+    bin_size = (price_max - price_min) / vol_profile_bins
+    volume_profile = df["Volume"].groupby(df["Close"].apply(lambda x: bin_size * round(x / bin_size, 0))).sum()
+    vp_prices = volume_profile.index.values
+    scaled_volumes = (volume_profile.values / volume_profile.max()) * (len(df) * 0.15)
+    right_edge_x = len(df) - 1
+    ax_price.barh(vp_prices, width=-scaled_volumes, left=right_edge_x, height=bin_size * 0.8, color="gray", alpha=0.2)
+
+    ax_price.legend(loc="upper left", fontsize=8)
+    ax_vol.set_ylabel("Volumen")
+
+    # --- MACD ---
+    ax_macd.plot(range(len(df)), df["MACD"], color="blue", lw=1.2, label="MACD (12,26)")
+    ax_macd.plot(range(len(df)), df["MACD_Signal"], color="orange", lw=1.0, label="Señal (9)")
+    ax_macd.bar(range(len(df)), df["MACD_Hist"], color="gray", alpha=0.5, label="Hist")
+    ax_macd.axhline(0, color="black", lw=0.8)
+    ax_macd.set_ylabel("MACD")
+    ax_macd.legend(loc="upper left", fontsize=8)
+
+    # --- RSI ---
+    ax_rsi.plot(range(len(df)), df["RSI"], color="purple", label=f"RSI ({rsi_p})")
+    ax_rsi.axhline(70, color="red", linestyle="--", alpha=0.5)
+    ax_rsi.axhline(30, color="green", linestyle="--", alpha=0.5)
+    ax_rsi.set_ylabel("RSI")
+    ax_rsi.legend(loc="upper left", fontsize=8)
+
+    # --- Estocástico ---
+    ax_stoch.plot(range(len(df)), df["%K"], color="blue", label=f"%K ({est_k},{est_s})")
+    ax_stoch.plot(range(len(df)), df["%D"], color="orange", linestyle="--", label=f"%D ({est_d})")
+    ax_stoch.axhline(80, color="gray", linestyle=":")
+    ax_stoch.axhline(20, color="gray", linestyle=":")
+    ax_stoch.set_ylabel("Estocástico")
+    ax_stoch.legend(loc="upper left", fontsize=8)
+
+    # --- ADX ---
+    ax_adx.plot(range(len(df)), df["ADX"], color="black", lw=2, label="ADX")
+    ax_adx.axhline(25, color="red", linestyle="-.", alpha=0.6, label="Umbral (25)")
+    ax_adx.set_ylabel("ADX")
+    ax_adx.legend(loc="upper left", fontsize=8)
+
+    # --- ROC + ATR (mismo panel, doble eje) ---
+    ax_rocatr.plot(range(len(df)), df["ROC"], color="cyan", label=f"ROC ({roc_p})")
+    ax_rocatr.axhline(0, color="gray", linestyle="-")
+    ax_rocatr.set_ylabel("ROC", color="cyan")
+    ax_atr2 = ax_rocatr.twinx()
+    ax_atr2.plot(range(len(df)), df["ATR"], color="magenta", label=f"ATR ({atr_p})")
+    ax_atr2.set_ylabel("ATR", color="magenta")
+    lines1, labels1 = ax_rocatr.get_legend_handles_labels()
+    lines2, labels2 = ax_atr2.get_legend_handles_labels()
+    ax_rocatr.legend(lines1 + lines2, labels1 + labels2, loc="upper left", fontsize=8)
+
+    # Eje X con fechas reales (solo en el panel inferior, compartido por sharex)
+    num_etiquetas = 10
+    indices = np.linspace(0, len(df) - 1, num_etiquetas, dtype=int)
+    ax_rocatr.set_xticks(indices)
+    ax_rocatr.set_xticklabels(df.index[indices].strftime("%Y-%m-%d"), rotation=20)
+    ax_rocatr.set_xlabel("Fecha")
+
+    for ax in [ax_price, ax_vol, ax_macd, ax_rsi, ax_stoch, ax_adx, ax_rocatr]:
+        ax.grid(True, alpha=0.25, linestyle="--")
+
+    # --- Equivolume (ancho de cada barra = volumen del día) ---
+    dfe = df_equivolume_base.copy()
+    dfe["Width"] = (dfe["Volume"] / dfe["Volume"].mean()) * 0.8
+
+    x_centers = []
+    current_x = 0.0
+    for width in dfe["Width"]:
+        x_centers.append(current_x + width / 2)
+        current_x += width + 0.1  # separación mínima entre barras
+    dfe["X_Center"] = x_centers
+
+    for _, row in dfe.iterrows():
+        color = "green" if row["Close"] >= row["Open"] else "red"
+        bottom = row["Low"]
+        height = row["High"] - row["Low"]
+        width = row["Width"]
+        left = row["X_Center"] - width / 2
+        rect = patches.Rectangle(
+            (left, bottom), width, height,
+            linewidth=1.2, edgecolor=color, facecolor=color, alpha=0.4,
+        )
+        ax_equiv.add_patch(rect)
+        ax_equiv.plot([left, left + width], [row["Close"], row["Close"]], color=color, lw=2)
+
+    num_etiquetas = 8
+    indices_muestreo = np.linspace(0, len(dfe) - 1, num_etiquetas, dtype=int)
+    ticks_x = dfe["X_Center"].iloc[indices_muestreo].values
+    labels_x = dfe.index[indices_muestreo].strftime("%Y-%m-%d")
+    ax_equiv.set_xticks(ticks_x)
+    ax_equiv.set_xticklabels(labels_x, rotation=15)
+    ax_equiv.set_xlim(-0.5, current_x + 0.5)
+    ax_equiv.set_ylim(dfe["Low"].min() * 0.98, dfe["High"].max() * 1.02)
+    ax_equiv.set_title(f"Equivolume — ancho de barra proporcional al volumen: {ticker}", fontsize=11, fontweight="bold")
+    ax_equiv.set_ylabel("Precio (Equivolume)")
+    ax_equiv.set_xlabel("Línea de tiempo (espaciada por volumen)")
+    ax_equiv.grid(True, alpha=0.25, linestyle="--")
+
+    legend_elements = [
+        Line2D([0], [0], color="green", lw=4, alpha=0.6, label="Alcista (más ancho = más volumen)"),
+        Line2D([0], [0], color="red", lw=4, alpha=0.6, label="Bajista (más ancho = más volumen)"),
+    ]
+    ax_equiv.legend(handles=legend_elements, loc="upper left", fontsize=8)
+
+    fig.subplots_adjust(left=0.06, right=0.98, top=0.98, bottom=0.03)
+
+    # ------------------------------------------------------------------
+    # 4. GUARDAR COMO UNA SOLA IMAGEN (solo si tú lo pides explícitamente)
+    # ------------------------------------------------------------------
+    if guardar_como:
+        plt.savefig(guardar_como, dpi=150, bbox_inches="tight")
+        print(f"Imagen guardada en: {guardar_como}")
+
+    plt.show()
+    return df
+    

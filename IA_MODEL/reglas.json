@@ -1,0 +1,45 @@
+{
+  "_fuente": "DEMO FICTICIA PARA PRUEBAS. No es un convenio real ni debe usarse para decisiones comerciales. Conserva las reglas solicitadas como ejemplos.",
+  "checkups": {
+    "id": "R-CHECKUPS",
+    "texto": "Los check-ups se otorgan con 50 asegurados. Se cuentan asegurados, sin importar que haya menos de 50 titulares. Falta confirmar expresamente si 50 es un mínimo para evaluar otras cantidades."
+  },
+  "endosos": {
+    "id": "R-ENDOSOS",
+    "texto": "No se permiten endosos personalizados. La política de otros tipos de endoso no está definida aquí."
+  },
+  "motociclismo": {
+    "id": "R-MOTO",
+    "texto": "Motociclismo: solo renovación; no se admite en nuevo negocio. Esto no define por sí solo otras condiciones de cobertura ni la actividad laboral de un repartidor."
+  },
+  "factores": {
+    "id": "R-FACTORES",
+    "texto": "Piso: 1.05 (5%). Máximo: 5.0. No está definido aquí a qué base se aplican ni otras condiciones de cálculo; no se interpreta 5.0 como 5%."
+  },
+  "administrativos": {
+    "id": "R-ADMIN",
+    "texto": "Un puesto administrativo puede entrar aunque el giro sea riesgoso, salvo exclusión expresa. Medios de comunicación y gasolineras están excluidos también para administrativos. Para decidir un caso, confirma sector y puesto mediante /evaluar. Los puestos mixtos u operativos requieren revisión."
+  },
+  "sectores": {
+    "id": "R-SECTORES",
+    "texto": "Medios de comunicación y gasolineras están expresamente excluidos, incluso para puestos administrativos. No se extiende automáticamente esta exclusión a proveedores, clientes ni sectores relacionados.",
+    "excluidos": [
+      "medios de comunicación",
+      "medios de comunicacion",
+      "gasolinera",
+      "gasolineras"
+    ],
+    "otros_giros": [
+      "manufactura",
+      "industria automotriz",
+      "construccion",
+      "mineria",
+      "comercio",
+      "servicios",
+      "transporte",
+      "petrolera"
+    ]
+  },
+  "_nombre_convenio": "Convenio de demostración Aurora 2026",
+  "_nota": "Compatible con chatbot.py entregado. Los campos que comienzan con _ son informativos. No agrega comprensión de lenguaje natural."
+}
